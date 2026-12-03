@@ -1335,6 +1335,127 @@ def _debate_animate_while_speaking(mini, condition: str, stop_event: threading.E
         pass
 
 
+def _debate_move(mini, head, antennas, body_deg, duration, method) -> None:
+    from reachy_mini.utils import create_head_pose
+
+    kwargs = dict(
+        head=create_head_pose(**head, degrees=True, mm=True),
+        body_yaw=np.deg2rad(body_deg),
+        duration=duration,
+        method=method,
+    )
+    if antennas is not None:
+        kwargs["antennas"] = np.deg2rad(antennas)
+    mini.goto_target(**kwargs)
+
+
+# "Listening" motion played automatically whenever the robot is not speaking,
+# so it does not freeze while the participant answers. It is IDENTICAL in both
+# conditions (the confidence manipulation stays in the speech and the speaking
+# body language) and it is a fixed cycle, so every participant sees the same
+# thing. Small amplitudes: slow breathing (z), small glances, antenna twitches.
+# Same keyframe format as DEBATE_KEYFRAMES.
+DEBATE_IDLE_KEYFRAMES = [
+    (dict(pitch=-2, yaw=0, roll=0, z=3),   [8, 8],   0,  1.2, "ease_in_out", 0.6),  # breathe in
+    (dict(pitch=1, yaw=0, roll=0, z=-1),   [0, 0],   0,  1.2, "ease_in_out", 0.8),  # breathe out
+    (dict(pitch=-1, yaw=6, roll=-2, z=2),  None,     2,  1.1, "minjerk",     1.2),  # small glance
+    (dict(pitch=0, yaw=0, roll=0, z=1),    [12, 4],  0,  1.0, "minjerk",     0.7),  # back, antenna twitch
+    (dict(pitch=-2, yaw=0, roll=0, z=3),   [6, 6],   0,  1.2, "ease_in_out", 0.6),  # breathe in
+    (dict(pitch=1, yaw=-5, roll=3, z=-1),  None,     -2, 1.2, "ease_in_out", 1.3),  # glance other side
+    (dict(pitch=0, yaw=0, roll=0, z=0),    [0, 0],   0,  1.0, "minjerk",     0.9),  # centre
+]
+
+# Experimenter-triggered reactions while the participant talks. IDENTICAL in
+# both conditions. Use them according to a fixed rule written in the protocol
+# (they are logged with a timestamp). Keyframes start and end near neutral.
+DEBATE_REACTIONS = {
+    "nod": {
+        "key": pygame.K_n,
+        "label": "[N] Hmm",
+        "frames": [
+            (dict(pitch=9, yaw=0, roll=0, z=0),   [15, 15], 0, 0.35, "minjerk", 0.05),
+            (dict(pitch=-2, yaw=0, roll=0, z=1),  None,     0, 0.35, "minjerk", 0.05),
+            (dict(pitch=8, yaw=0, roll=0, z=0),   None,     0, 0.35, "minjerk", 0.05),
+            (dict(pitch=0, yaw=0, roll=0, z=0),   [5, 5],   0, 0.40, "minjerk", 0.2),
+        ],
+    },
+    "tilt": {
+        "key": pygame.K_t,
+        "label": "[T] Doute",
+        "frames": [
+            (dict(pitch=-4, yaw=4, roll=16, z=0), [30, -10], 0, 0.80, "minjerk",     1.0),
+            (dict(pitch=0, yaw=0, roll=0, z=0),   [0, 0],    0, 0.70, "ease_in_out", 0.2),
+        ],
+    },
+    "shake": {
+        "key": pygame.K_d,
+        "label": "[D] Désaccord",
+        "frames": [
+            (dict(pitch=2, yaw=14, roll=0, z=0),  [-15, -15], 0, 0.30, "minjerk", 0.0),
+            (dict(pitch=2, yaw=-14, roll=0, z=0), None,       0, 0.35, "minjerk", 0.0),
+            (dict(pitch=2, yaw=12, roll=0, z=0),  None,       0, 0.35, "minjerk", 0.0),
+            (dict(pitch=0, yaw=0, roll=0, z=0),   [0, 0],     0, 0.40, "minjerk", 0.2),
+        ],
+    },
+}
+
+
+def _debate_play_frames(mini, frames, stop_event: threading.Event,
+                        loop: bool = False) -> None:
+    """Play keyframes once (or in a loop) until stop_event is set."""
+    try:
+        while not stop_event.is_set():
+            for head, antennas, body_deg, duration, method, pause in frames:
+                if stop_event.is_set():
+                    return
+                _debate_move(mini, head, antennas, body_deg, duration, method)
+                if stop_event.wait(pause):
+                    return
+            if not loop:
+                return
+    except Exception:
+        pass
+
+
+DEBATE_LOG_DIR = Path(__file__).parent / "logs"
+DEBATE_PARTICIPANT = ""  # set from --participant in main()
+
+
+class _DebateLog:
+    """One CSV per block-8 run: every line, reaction, stop and condition change."""
+
+    def __init__(self, participant: str) -> None:
+        import csv
+
+        DEBATE_LOG_DIR.mkdir(exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        name = f"session_{participant}_{stamp}.csv" if participant else f"session_{stamp}.csv"
+        self.path = DEBATE_LOG_DIR / name
+        self._t0 = time.monotonic()
+        self._lock = threading.Lock()
+        self._participant = participant
+        self._file = open(self.path, "w", newline="", encoding="utf-8")
+        self._writer = csv.writer(self._file)
+        self._writer.writerow(["time", "elapsed_s", "participant", "condition", "event", "detail"])
+        self._file.flush()
+
+    def write(self, condition: str, event: str, detail: str = "") -> None:
+        with self._lock:
+            if self._file.closed:
+                return
+            self._writer.writerow([
+                time.strftime("%Y-%m-%d %H:%M:%S"),
+                f"{time.monotonic() - self._t0:.2f}",
+                self._participant, condition, event, detail,
+            ])
+            self._file.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._file.closed:
+                self._file.close()
+
+
 def block_8_pygame_debate() -> None:
     """Contrôle manuel via Pygame du débat Autobahn (biaisé contre la limitation de vitesse)."""
     from reachy_mini import ReachyMini
@@ -1364,10 +1485,10 @@ def block_8_pygame_debate() -> None:
     clock = pygame.time.Clock()
 
     condition = "confident"
-    # `busy` is set to True only by the main thread (in start_line) and back to
-    # False only by the worker once its cleanup is finished, so a new line can
-    # never start while the previous one is still running or returning to
-    # neutral.
+    # `busy` is set to True only by the main thread (in launch) and back to
+    # False only by the worker once its cleanup is finished, so a new action
+    # (line, reaction, stop) can never start while the previous one is still
+    # running or returning to neutral.
     busy = False
     # Each run gets its own stop event so that a new run can never "revive" or
     # be cancelled by a previous one.
@@ -1375,9 +1496,26 @@ def block_8_pygame_debate() -> None:
     status_msg = "Prêt — sélectionne une réplique manuellement."
     last_label = "Aucune"
 
+    # Idle "listening" motion between actions. Only one thread drives the
+    # robot at a time: every action stops the idle loop (and waits for its
+    # current move to finish) before moving, and restarts it at the end.
+    idle_enabled = True
+    idle_lock = threading.Lock()
+    idle_stop: threading.Event | None = None
+    idle_thread: threading.Thread | None = None
+
+    log = _DebateLog(DEBATE_PARTICIPANT)
+    print(f"Journal de séance : {log.path}")
+    log.write(condition, "session_start")
+
     btn_cond_conf = pygame.Rect(25, 20, 170, 42)
     btn_cond_hes = pygame.Rect(205, 20, 170, 42)
     btn_stop = pygame.Rect(835, 20, 180, 42)
+
+    reaction_buttons: list[tuple[pygame.Rect, str]] = []
+    for idx, name in enumerate(DEBATE_REACTIONS):
+        reaction_buttons.append((pygame.Rect(390 + idx * 148, 20, 138, 42), name))
+    reaction_keys = {r["key"]: name for name, r in DEBATE_REACTIONS.items()}
 
     line_buttons: list[tuple[pygame.Rect, dict[str, str]]] = []
     cols = 3
@@ -1396,7 +1534,55 @@ def block_8_pygame_debate() -> None:
         )
         line_buttons.append((rect, item))
 
-    def trigger_stop(mini) -> None:
+    def start_idle() -> None:
+        nonlocal idle_stop, idle_thread
+        with idle_lock:
+            if not idle_enabled:
+                return
+            if idle_thread is not None and idle_thread.is_alive():
+                return
+            ev = threading.Event()
+            idle_stop = ev
+            idle_thread = threading.Thread(
+                target=_debate_play_frames,
+                args=(mini, DEBATE_IDLE_KEYFRAMES, ev, True),
+                daemon=True,
+            )
+            idle_thread.start()
+
+    def stop_idle() -> None:
+        with idle_lock:
+            ev, th = idle_stop, idle_thread
+        if ev is not None:
+            ev.set()
+        if th is not None:
+            # Longer than the longest single move, so the idle loop has
+            # finished its current move before anyone else commands the robot.
+            th.join(timeout=DEBATE_MAX_MOVE_S + 0.3)
+
+    def exclusive_worker(body, run_stop: threading.Event) -> None:
+        nonlocal busy
+        try:
+            stop_idle()
+            if not run_stop.is_set():
+                body(run_stop)
+        finally:
+            run_stop.set()
+            _debate_go_neutral(mini)
+            # Restart the idle loop BEFORE clearing `busy`, so that the next
+            # action always finds it running and stops it first.
+            start_idle()
+            busy = False
+
+    def launch(body) -> threading.Event:
+        nonlocal busy, current_stop
+        run_stop = threading.Event()
+        busy = True
+        current_stop = run_stop
+        threading.Thread(target=exclusive_worker, args=(body, run_stop), daemon=True).start()
+        return run_stop
+
+    def trigger_stop() -> None:
         nonlocal status_msg
         was_busy = busy
         if current_stop is not None:
@@ -1404,57 +1590,71 @@ def block_8_pygame_debate() -> None:
         if pygame.mixer.get_init():
             pygame.mixer.music.stop()
         status_msg = "Arrêt manuel et retour au neutre."
-        # While a line is running, its worker returns to neutral and clears
-        # `busy` itself; only move here when nothing else is driving the robot.
+        log.write(condition, "stop", "during_action" if was_busy else "idle")
+        # While an action is running, its worker returns to neutral and clears
+        # `busy` itself; only start a reset when nothing else drives the robot.
         if not was_busy:
-            threading.Thread(target=_debate_go_neutral, args=(mini,), daemon=True).start()
+            launch(lambda run_stop: None)
 
-    def start_line(mini, item: dict[str, str], cond: str) -> None:
-        nonlocal busy, current_stop, status_msg, last_label
-        run_stop = threading.Event()
-        busy = True
-        current_stop = run_stop
-        last_label = f"{item['label']} ({cond.upper()})"
-        status_msg = f"Parole en cours : {last_label}"
-        threading.Thread(
-            target=play_line_worker,
-            args=(mini, item, cond, run_stop),
-            daemon=True,
-        ).start()
+    def toggle_idle() -> None:
+        nonlocal idle_enabled, status_msg
+        idle_enabled = not idle_enabled
+        status_msg = f"Écoute automatique : {'ON' if idle_enabled else 'OFF'}"
+        log.write(condition, "idle_on" if idle_enabled else "idle_off")
+        # Stops the idle loop, returns to neutral, restarts it only if enabled.
+        launch(lambda run_stop: None)
 
-    def play_line_worker(mini, item: dict[str, str], cond: str,
-                         run_stop: threading.Event) -> None:
-        nonlocal busy, status_msg
-        anim_thread: threading.Thread | None = None
-        was_stopped = False
-        try:
-            wav_path = _synthesize_debate_wav(_get_debate_line_text(item, cond), cond)
-            anim_thread = threading.Thread(
-                target=_debate_animate_while_speaking,
-                args=(mini, cond, run_stop),
-                daemon=True,
-            )
-            anim_thread.start()
+    def start_reaction(name: str) -> None:
+        nonlocal status_msg, last_label
+        reaction = DEBATE_REACTIONS[name]
+        last_label = f"Réaction : {reaction['label']}"
+        status_msg = f"Réaction en cours : {reaction['label']}"
+        log.write(condition, "reaction", name)
 
-            if wav_path.exists():
-                pygame.mixer.music.load(str(wav_path))
-                pygame.mixer.music.set_volume(DEBATE_VOICE[cond]["volume"])
-                pygame.mixer.music.play()
-                while pygame.mixer.music.get_busy() and not run_stop.is_set():
-                    time.sleep(0.05)
-            else:
-                status_msg = f"Audio introuvable pour : {last_label}"
-        finally:
-            was_stopped = run_stop.is_set()
-            run_stop.set()
-            if anim_thread is not None:
-                # Longer than the longest single animation move so the
-                # animation has finished before we command the neutral pose.
-                anim_thread.join(timeout=DEBATE_MAX_MOVE_S + 0.3)
-            _debate_go_neutral(mini)
-            if not was_stopped and status_msg.startswith("Parole en cours"):
-                status_msg = f"Terminé : {last_label}"
-            busy = False
+        def body(run_stop: threading.Event) -> None:
+            _debate_play_frames(mini, reaction["frames"], run_stop)
+
+        launch(body)
+
+    def start_line(item: dict[str, str], cond: str) -> None:
+        nonlocal status_msg, last_label
+        label = f"{item['label']} ({cond.upper()})"
+        last_label = label
+        status_msg = f"Parole en cours : {label}"
+        log.write(cond, "line_start", item["id"])
+
+        def body(run_stop: threading.Event) -> None:
+            nonlocal status_msg
+            anim_thread: threading.Thread | None = None
+            try:
+                wav_path = _synthesize_debate_wav(_get_debate_line_text(item, cond), cond)
+                anim_thread = threading.Thread(
+                    target=_debate_animate_while_speaking,
+                    args=(mini, cond, run_stop),
+                    daemon=True,
+                )
+                anim_thread.start()
+
+                if wav_path.exists():
+                    pygame.mixer.music.load(str(wav_path))
+                    pygame.mixer.music.set_volume(DEBATE_VOICE[cond]["volume"])
+                    pygame.mixer.music.play()
+                    while pygame.mixer.music.get_busy() and not run_stop.is_set():
+                        time.sleep(0.05)
+                else:
+                    status_msg = f"Audio introuvable pour : {label}"
+            finally:
+                was_stopped = run_stop.is_set()
+                run_stop.set()
+                if anim_thread is not None:
+                    anim_thread.join(timeout=DEBATE_MAX_MOVE_S + 0.3)
+                log.write(cond, "line_end", f"{item['id']}:{'stopped' if was_stopped else 'completed'}")
+                if not was_stopped and status_msg.startswith("Parole en cours"):
+                    status_msg = f"Terminé : {label}"
+
+        launch(body)
+
+    start_idle()
 
     with stack:
         running = True
@@ -1468,23 +1668,35 @@ def block_8_pygame_debate() -> None:
                     running = False
                 elif event.type == pygame.KEYDOWN:
                     if event.key in (pygame.K_SPACE, pygame.K_ESCAPE):
-                        trigger_stop(mini)
+                        trigger_stop()
+                    elif event.key in reaction_keys and not busy:
+                        start_reaction(reaction_keys[event.key])
+                    elif event.key == pygame.K_i and not busy:
+                        toggle_idle()
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     pos = event.pos
                     if btn_cond_conf.collidepoint(pos) and not busy:
+                        if condition != "confident":
+                            log.write("confident", "condition_change")
                         condition = "confident"
                         status_msg = "Condition active : CONFIANT"
                     elif btn_cond_hes.collidepoint(pos) and not busy:
+                        if condition != "hesitant":
+                            log.write("hesitant", "condition_change")
                         condition = "hesitant"
                         status_msg = "Condition active : HÉSITANT"
                     elif btn_stop.collidepoint(pos):
-                        trigger_stop(mini)
+                        trigger_stop()
                     elif not busy:
-                        for rect, item in line_buttons:
+                        for rect, name in reaction_buttons:
                             if rect.collidepoint(pos):
-                                start_line(mini, item,
-                                           item.get("force_condition", condition))
+                                start_reaction(name)
                                 break
+                        else:
+                            for rect, item in line_buttons:
+                                if rect.collidepoint(pos):
+                                    start_line(item, item.get("force_condition", condition))
+                                    break
 
             screen.fill((24, 27, 34))
 
@@ -1497,6 +1709,12 @@ def block_8_pygame_debate() -> None:
             hes_surf = font_bold.render("Condition : HÉSITANT", True, (255, 255, 255))
             screen.blit(conf_surf, conf_surf.get_rect(center=btn_cond_conf.center))
             screen.blit(hes_surf, hes_surf.get_rect(center=btn_cond_hes.center))
+
+            for rect, name in reaction_buttons:
+                col = (85, 90, 100) if busy else (70, 110, 120)
+                pygame.draw.rect(screen, col, rect, border_radius=8)
+                r_surf = font.render(DEBATE_REACTIONS[name]["label"], True, (255, 255, 255))
+                screen.blit(r_surf, r_surf.get_rect(center=rect.center))
 
             pygame.draw.rect(screen, (185, 52, 52), btn_stop, border_radius=8)
             stop_txt = font_bold.render("STOP / NEUTRE [Espace]", True, (255, 255, 255))
@@ -1518,11 +1736,23 @@ def block_8_pygame_debate() -> None:
 
             status_surf = font.render(status_msg, True, (230, 235, 245))
             last_surf = font.render(f"Dernière : {last_label}", True, (165, 175, 190))
+            idle_surf = font.render(
+                f"Écoute automatique [I] : {'ON' if idle_enabled else 'OFF'}",
+                True, (120, 200, 140) if idle_enabled else (200, 120, 120),
+            )
             screen.blit(status_surf, (25, 595))
             screen.blit(last_surf, (25, 622))
+            screen.blit(idle_surf, (760, 622))
 
             pygame.display.flip()
             clock.tick(60)
+
+        # Stop the idle loop before the robot connection is closed.
+        with idle_lock:
+            idle_enabled = False
+        stop_idle()
+        log.write(condition, "session_end")
+        log.close()
 
     pygame.quit()
 
@@ -1547,7 +1777,11 @@ BLOCKS = {
 def main() -> None:
     parser = argparse.ArgumentParser(description="Reachy Mini workshop runner")
     parser.add_argument("--block", type=int, required=True, choices=sorted(BLOCKS.keys()))
+    parser.add_argument("--participant", default="",
+                        help="Identifiant anonyme du participant (block 8 : nom du journal CSV)")
     args = parser.parse_args()
+    global DEBATE_PARTICIPANT
+    DEBATE_PARTICIPANT = re.sub(r"[^A-Za-z0-9_-]", "", args.participant)
     BLOCKS[args.block]()
 
 
