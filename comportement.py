@@ -1413,8 +1413,9 @@ def _debate_play_frames(mini, frames, stop_event: threading.Event,
                     return
             if not loop:
                 return
-    except Exception:
-        pass
+    except Exception as exc:
+        # Printed, not swallowed: a reaction that fails must be visible.
+        print(f"Erreur de mouvement : {exc!r}")
 
 
 DEBATE_LOG_DIR = Path(__file__).parent / "logs"
@@ -1516,6 +1517,9 @@ def block_8_pygame_debate() -> None:
     for idx, name in enumerate(DEBATE_REACTIONS):
         reaction_buttons.append((pygame.Rect(390 + idx * 148, 20, 138, 42), name))
     reaction_keys = {r["key"]: name for name, r in DEBATE_REACTIONS.items()}
+    # Also match the typed character, so the keys work whatever the keyboard
+    # layout or keycode the OS reports.
+    reaction_chars = {pygame.key.name(r["key"]): name for name, r in DEBATE_REACTIONS.items()}
 
     line_buttons: list[tuple[pygame.Rect, dict[str, str]]] = []
     cols = 3
@@ -1610,6 +1614,7 @@ def block_8_pygame_debate() -> None:
         last_label = f"Réaction : {reaction['label']}"
         status_msg = f"Réaction en cours : {reaction['label']}"
         log.write(condition, "reaction", name)
+        print(f"Réaction : {name}")
 
         def body(run_stop: threading.Event) -> None:
             _debate_play_frames(mini, reaction["frames"], run_stop)
@@ -1669,10 +1674,19 @@ def block_8_pygame_debate() -> None:
                 elif event.type == pygame.KEYDOWN:
                     if event.key in (pygame.K_SPACE, pygame.K_ESCAPE):
                         trigger_stop()
-                    elif event.key in reaction_keys and not busy:
-                        start_reaction(reaction_keys[event.key])
-                    elif event.key == pygame.K_i and not busy:
-                        toggle_idle()
+                    else:
+                        char = (event.unicode or "").lower()
+                        name = reaction_keys.get(event.key) or reaction_chars.get(char)
+                        is_idle_key = event.key == pygame.K_i or char == "i"
+                        if (name or is_idle_key) and busy:
+                            # Reactions only play while the robot is silent.
+                            status_msg = "Robot occupé (réplique en cours) : touche ignorée."
+                            print(status_msg)
+                            log.write(condition, "key_ignored_busy", name or "idle_toggle")
+                        elif name:
+                            start_reaction(name)
+                        elif is_idle_key:
+                            toggle_idle()
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     pos = event.pos
                     if btn_cond_conf.collidepoint(pos) and not busy:
